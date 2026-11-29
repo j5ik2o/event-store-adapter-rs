@@ -339,6 +339,23 @@ class ReleaseWorkflowRunTest(unittest.TestCase):
         self.assertEqual(self.fixture.releases.read_text(), 'v5.2.0\n')
         self.assertEqual(self.latest_edits(), ['v5.2.1'])
 
+    def test_a_greater_release_marked_prerelease_is_not_marked_latest(self):
+        """#381 の CodeRabbit の指摘：GitHub はプレリリースを Latest にできないので、タグ名が正式版でも選ばない。"""
+        self.fixture.release_commit()
+        self.fixture.releases.write_text('v5.2.0\nv5.3.0 prerelease\n')
+        results = self.fixture.release(start='github-release', needs={'confirm': {'result': 'success', 'outputs': {}}})
+        self.assertTrue(results['github-release'].succeeded, [s.stderr for s in results['github-release'].steps])
+        self.assertEqual(self.latest_edits(), ['v5.2.1'])
+
+    def test_its_own_release_marked_prerelease_is_not_marked_latest(self):
+        """一覧にプレリリースとして出ている RELEASE_TAG は、足さない（前からあったリリースを作り直さない道）。"""
+        self.fixture.release_commit()
+        self.fixture.releases.write_text('v5.2.0\nv5.2.1 prerelease\n')
+        results = self.fixture.release(start='github-release', needs={'confirm': {'result': 'success', 'outputs': {}}})
+        self.assertTrue(results['github-release'].succeeded, [s.stderr for s in results['github-release'].steps])
+        self.assertFalse(self.fixture.gh_calls('release', 'create'))
+        self.assertEqual(self.latest_edits(), ['v5.2.0'])
+
     def test_runs_in_any_order_end_with_the_greatest_release_latest(self):
         """古い版の実行があとから動いても（同時でなければ）、最後に最大の版が Latest に戻る。"""
         for order in (('v5.3.0', 'v5.2.1'), ('v5.2.1', 'v5.3.0')):
