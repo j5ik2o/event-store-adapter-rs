@@ -341,6 +341,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '24.22.3'
+      - uses: j5ik2o/ci/actions/aislop-bootstrap-verify@aislop-check-v8
       - run: npm ci
       - run: npm run check:aislop
       - run: npm run test:aislop
