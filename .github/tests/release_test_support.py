@@ -335,8 +335,10 @@ with open(os.environ['FAKE_LOG'], 'a') as log:
 
 FAKE_GH = r'''#!/usr/bin/env python3
 """偽の gh。commits/<sha>/pulls は FAKE_PULLS のファイル、pulls/<番号> はその中の同じ番号の最初の項目、
-releases は FAKE_RELEASES のファイル（1行に1つのタグ。release create はそこにタグを足す）。"""
-import json, os, re, sys
+releases は FAKE_RELEASES のファイル（1行に1つのタグ。後ろに ` prerelease` か ` draft` を付けられる。
+release create はそこにタグを足す）。--jq は本物の jq で評価する。"""
+import json, os, re, subprocess, sys
+JQ_ENV = None
 args = sys.argv[1:]
 with open(os.environ['FAKE_LOG'], 'a') as log:
     log.write(json.dumps({'tool': 'gh', 'args': args}) + '\n')
@@ -348,7 +350,12 @@ elif args[:1] == ['api'] and re.search(r'/pulls/[0-9]+$', args[-1]):
 elif args[:1] == ['api'] and any(a.endswith('/releases') for a in args):
     if os.environ.get('FAKE_RELEASES_FAIL'):
         sys.exit('HTTP 502')
-    print(open(os.environ['FAKE_RELEASES']).read(), end='')
+    releases = [{'tag_name': tag, 'draft': 'draft' in flags, 'prerelease': 'prerelease' in flags}
+                for tag, *flags in (line.split() for line in open(os.environ['FAKE_RELEASES']) if line.strip())]
+    jq = args[args.index('--jq') + 1] if '--jq' in args else '.'
+    # jq は試験を動かした環境（PATH・HOME）で探す（mise の shim は HOME を読む）
+    print(subprocess.run(['jq', '-r', jq], input=json.dumps(releases), capture_output=True, text=True,
+                         env=JQ_ENV, check=True).stdout, end='')
 elif args[:2] == ['release', 'create']:
     # 作ったリリースは、そのあとの一覧に出る（FAKE_RELEASES_LAG があれば、まだ出ない）
     if not os.environ.get('FAKE_RELEASES_LAG'):
@@ -377,7 +384,9 @@ def fake_bin(directory):
     for name, text in (('cargo', FAKE_CARGO), ('rustup', FAKE_RUSTUP), ('gh', FAKE_GH),
                        ('sha256sum', FAKE_SHA256SUM)):
         path = directory / name
-        path.write_text(text.replace('#!/usr/bin/env python3', f'#!{sys.executable}', 1))
+        jq_env = {key: os.environ[key] for key in ('PATH', 'HOME') if key in os.environ}
+        path.write_text(text.replace('#!/usr/bin/env python3', f'#!{sys.executable}', 1)
+                        .replace('JQ_ENV = None', f'JQ_ENV = {jq_env!r}', 1))
         path.chmod(0o755)
     return directory
 

@@ -257,7 +257,11 @@ jobs:
     runs-on: ubuntu-latest
     # concurrency は付けない。待っているジョブが同じグループの後のジョブに置き換えられ、公開した版のリリースが
     # 作られないことがある（#375 の CodeRabbit の指摘）。置き換えない `queue: max` は actionlint 1.7.12 が受け付けない。
-    # Latest は、作ったあとの手順が一覧を読み直して直す（何度動いても同じ結果）
+    # Latest は、作ったあとの手順が一覧を読み直し、プレリリースでない最大の vX.Y.Z を Latest にする（一覧に最大の版が
+    # 反映されている限り、何度動いても同じ結果）。ずれる原因は、版の違う実行の同時の動きと、一覧への反映の遅れ。直すには、
+    # 一覧に最大の版が出てから github-release のジョブを再実行する（GitHub Actions では手順だけを再実行できない）か、
+    # 待たずに gh release edit <最大の vX.Y.Z> --latest を流す。どちらの前にも、最大の版のプレリリースの印を確かめる
+    # （GitHub はプレリリースを Latest にできない。次の手順のコメント）
     permissions:
       contents: write
     steps:
@@ -312,12 +316,23 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -o pipefail
-          # リリースを作ったあとに一覧を読み直し、最大の正式版（vX.Y.Z）のリリースを Latest にする。版の違う実行が
-          # 同時にこの手順を動かない限り、最大の版が Latest になる（何度動いても同じ結果。#375 の CodeRabbit の指摘）。
-          # 作った直後のリリースが一覧にまだ出ないことがあるので、前の手順で作った（またはあった）RELEASE_TAG を足して選ぶ
-          RELEASED=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" --jq '.[] | select(.draft | not) | .tag_name')
-          LATEST_TAG=$(printf '%s\n%s\n' "$RELEASED" "$RELEASE_TAG" \
-            | python3 "${GITHUB_WORKSPACE}"/.github/release-gate.py latest-tag)
+          # リリースを作ったあとに一覧を読み直し、最大の正式版（vX.Y.Z）のリリースを Latest にする。GitHub はプレリリースと
+          # 下書きを Latest にできないので、タグ名が vX.Y.Z でも、その印があるリリースは選ばない（#381 の CodeRabbit の指摘）。
+          # 版の違う実行が同時にこの手順を動かず、一覧に最大の版が反映されている限り、最大の版が Latest になる（何度動いても
+          # 同じ結果。#375 の CodeRabbit の指摘）。ずれる原因は、その同時の動きと、一覧への反映の遅れ。直すには、一覧に最大の版が
+          # 出てから github-release のジョブを再実行する（GitHub Actions では手順だけを再実行できない）か、待たずに
+          # gh release edit <最大の vX.Y.Z> --latest を流す。最大の vX.Y.Z が選ばれないときは、先に
+          # gh release view <その vX.Y.Z> --json isPrerelease でプレリリースの印を確かめ、印が誤りなら
+          # gh release edit <その vX.Y.Z> --prerelease=false で外してから直す。
+          # 作った直後のリリースが一覧にまだ出ないことがあるので、一覧に無い RELEASE_TAG は足して選ぶ（前の手順が
+          # プレリリースにせずに作った）。一覧に出ていれば、一覧の印に従う
+          RELEASES=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
+            --jq '.[] | "\(.tag_name) \(.draft or .prerelease)"')
+          CANDIDATES=$(awk '$2 == "false" { print $1 }' <<< "$RELEASES")
+          if ! awk -v tag="$RELEASE_TAG" '$1 == tag { found = 1 } END { exit !found }' <<< "$RELEASES"; then
+            CANDIDATES=$(printf '%s\n%s\n' "$CANDIDATES" "$RELEASE_TAG")
+          fi
+          LATEST_TAG=$(printf '%s\n' "$CANDIDATES" | python3 "${GITHUB_WORKSPACE}"/.github/release-gate.py latest-tag)
           if [[ -z "$LATEST_TAG" ]]; then
             echo "::error::no GitHub release of a version vX.Y.Z exists"
             exit 1
