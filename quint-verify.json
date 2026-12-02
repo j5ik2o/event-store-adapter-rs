@@ -1,0 +1,25 @@
+{
+  "specs": [
+    {
+      "spec": ".github/quint/release_path.qnt",
+      "main": "rs",
+      "invariant": "safety",
+      "max_steps": 5,
+      "timeout_sec": 180
+    },
+    {
+      "spec": ".github/quint/release_path.qnt",
+      "main": "rsNoManual",
+      "invariant": "safety",
+      "max_steps": 5,
+      "timeout_sec": 180
+    },
+    {
+      "spec": ".github/quint/release_path.qnt",
+      "main": "rsReleasesOnly",
+      "invariant": "safety",
+      "max_steps": 5,
+      "timeout_sec": 180
+    }
+  ]
+}
