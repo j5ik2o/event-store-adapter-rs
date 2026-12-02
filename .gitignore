@@ -78,3 +78,5 @@ aidlc/diagnostics/
 .claude/settings.local.json
 # Node.js dependencies (aislop check)
 node_modules/
+# Quint / Apalache model checker output
+_apalache-out/
