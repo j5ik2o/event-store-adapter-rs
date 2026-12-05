@@ -8,7 +8,7 @@ use googleapis_tonic_google_bigtable_v2::google::bigtable::v2::mutation::{
   DeleteFromColumn, Mutation as MutationKind, SetCell,
 };
 use googleapis_tonic_google_bigtable_v2::google::bigtable::v2::read_rows_response::cell_chunk::RowStatus;
-use googleapis_tonic_google_bigtable_v2::google::bigtable::v2::row_filter::{Chain, Filter};
+use googleapis_tonic_google_bigtable_v2::google::bigtable::v2::row_filter::{Chain, Filter, Interleave};
 use googleapis_tonic_google_bigtable_v2::google::bigtable::v2::row_range::{EndKey, StartKey};
 #[cfg(feature = "test-hooks")]
 use googleapis_tonic_google_bigtable_v2::google::bigtable::v2::MutateRowRequest;
@@ -88,6 +88,26 @@ pub(super) fn value_equals(value: &[u8]) -> RowFilter {
 /// 前から順にフィルターを適用する。
 pub(super) fn chain(filters: Vec<RowFilter>) -> RowFilter {
   filter_of(Filter::Chain(Chain { filters }))
+}
+
+/// 対象集約の範囲内で、各行の履歴状態と末尾行の存在を同時に読む（BT-11）。
+pub(super) fn history_scan_filter(h: crate::seq_nr::SeqNr) -> RowFilter {
+  use std::fmt::Write;
+
+  // 範囲が集約の接頭辞を固定する。末尾の8バイトだけを照合するので、フィルター長は集約ID長に依存しない。
+  let mut pattern = String::from(r"\C*");
+  for byte in h.to_be_bytes() {
+    write!(pattern, r"\x{byte:02x}").expect("writing to a String cannot fail");
+  }
+  let tail_marker = chain(vec![
+    filter_of(Filter::RowKeyRegexFilter(pattern.into_bytes())),
+    column(FAMILY_EVENT, EVENT_ENVELOPE),
+    latest_cell(),
+    filter_of(Filter::StripValueTransformer(true)),
+  ]);
+  filter_of(Filter::Interleave(Interleave {
+    filters: vec![latest_cell_exists(FAMILY_HISTORY, HISTORY_STATE), tail_marker],
+  }))
 }
 
 /// 列の最新 1 セルが `expected` のときだけ、セルを通すフィルター（条件付き更新の条件）。

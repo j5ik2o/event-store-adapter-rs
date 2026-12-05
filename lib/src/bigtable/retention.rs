@@ -7,13 +7,18 @@
 use super::backend::{invalid_data, retention_failure, BigtableBackend, BigtableShared};
 use super::keys::{journal_range, journal_row_key, journal_seq_nr};
 use super::rows::{
-  chain, column, delete_column, latest_cell, latest_cell_equals, replace_cell, FAMILY_HISTORY, HISTORY_ENVELOPE,
+  delete_column, history_scan_filter, latest_cell_equals, replace_cell, FAMILY_HISTORY, HISTORY_ENVELOPE,
   HISTORY_STATE, STATE_ACTIVE, STATE_RETIRED,
 };
 use crate::aggregate_id::AidString;
 use crate::error::{EventStoreError, RetentionFailure, StorageOperation};
 use crate::retention::select_expired_history_after_append;
 use crate::seq_nr::SeqNr;
+
+struct HistoryScan {
+  active: Vec<SeqNr>,
+  tail_written: bool,
+}
 
 impl<A, P> BigtableBackend<A, P> {
   /// 履歴を整理する。h は追記で確定した seq_nr である。
@@ -29,11 +34,7 @@ impl<A, P> BigtableBackend<A, P> {
     let query_failure = |error| retention_failure(aid, h, "retention-query", error);
     let delete_failure = |error| retention_failure(aid, h, "retention-delete", error);
     let history = self.shared.scan_history(prefix, h).await.map_err(query_failure)?;
-    let visible: Vec<SeqNr> = history
-      .iter()
-      .filter(|(_, active)| *active)
-      .map(|(seq_nr, _)| *seq_nr)
-      .collect();
+    let visible = history.active;
     #[cfg(feature = "test-hooks")]
     let visible = if let Some(hooks) = &self.shared.hooks {
       hooks
@@ -42,7 +43,7 @@ impl<A, P> BigtableBackend<A, P> {
     } else {
       visible
     };
-    let expired = select_expired_history_after_append(&visible, Some(h), keep);
+    let expired = select_expired_history_after_append(&visible, (!history.tail_written).then_some(h), keep);
     if expired.is_empty() {
       return Ok(());
     }
@@ -62,33 +63,28 @@ impl<A, P> BigtableBackend<A, P> {
 }
 
 impl BigtableShared {
-  /// journal の `[1, h]` で、履歴の状態を持つ行を読む。`(seq_nr, active か)` を seq_nr の昇順で返す。
-  ///
-  /// 状態だけを読むので、履歴の payload は転送しない（BT-11）。
-  async fn scan_history(&self, prefix: &[u8], h: SeqNr) -> Result<Vec<(SeqNr, bool)>, EventStoreError> {
+  /// 同じ範囲読み取りで active な履歴の番号と、確定した末尾の行が書き出されているかを返す。
+  async fn scan_history(&self, prefix: &[u8], h: SeqNr) -> Result<HistoryScan, EventStoreError> {
     let operation = StorageOperation::Append;
     let (range_start, range_end) = journal_range(prefix, 1, h + 1);
     let rows = self
       .journal
-      .read_range(
-        range_start,
-        range_end,
-        chain(vec![column(FAMILY_HISTORY, HISTORY_STATE), latest_cell()]),
-        operation,
-      )
+      .read_range(range_start, range_end, history_scan_filter(h), operation)
       .await?;
-    rows
-      .iter()
-      .map(|row| {
-        let seq_nr = journal_seq_nr(prefix, &row.row_key)
-          .ok_or_else(|| invalid_data(operation, "a journal row key does not hold a seq_nr"))?;
-        match row.value(FAMILY_HISTORY, HISTORY_STATE) {
-          Some(state) if state == STATE_ACTIVE => Ok((seq_nr, true)),
-          Some(state) if state == STATE_RETIRED => Ok((seq_nr, false)),
-          _ => Err(invalid_data(operation, "a journal row holds an unknown history state")),
-        }
-      })
-      .collect()
+    let mut active = Vec::new();
+    let mut tail_written = false;
+    for row in rows {
+      let seq_nr = journal_seq_nr(prefix, &row.row_key)
+        .ok_or_else(|| invalid_data(operation, "a journal row key does not hold a seq_nr"))?;
+      tail_written |= seq_nr == h;
+      match row.value(FAMILY_HISTORY, HISTORY_STATE) {
+        Some(state) if state == STATE_ACTIVE => active.push(seq_nr),
+        Some(state) if state == STATE_RETIRED => {}
+        None => {} // BT-5: イベントだけを持つ既存の末尾行には履歴を補わない。
+        Some(_) => return Err(invalid_data(operation, "a journal row holds an unknown history state")),
+      }
+    }
+    Ok(HistoryScan { active, tail_written })
   }
 
   /// active な履歴の行を、履歴の封筒を削除して `retired` にする。1 回の CheckAndMutateRow で行い、event のセルは残す。
@@ -117,14 +113,9 @@ impl BigtableShared {
     let Some(head) = self.read_head(&prefix, aid, operation).await? else {
       return Ok(Vec::new());
     };
-    let rows = self.scan_history(&prefix, head.seq_nr).await?;
-    let mut history: Vec<SeqNr> = rows
-      .iter()
-      .filter(|(_, active)| *active)
-      .map(|(seq_nr, _)| *seq_nr)
-      .collect();
-    let tail_row_exists = rows.iter().any(|(seq_nr, _)| *seq_nr == head.seq_nr);
-    if self.keep_snapshot_count.is_some() && head.has_snapshot && !tail_row_exists {
+    let scan = self.scan_history(&prefix, head.seq_nr).await?;
+    let mut history = scan.active;
+    if self.keep_snapshot_count.is_some() && head.has_snapshot && !scan.tail_written {
       history.push(head.seq_nr);
     }
     history.sort_unstable();
