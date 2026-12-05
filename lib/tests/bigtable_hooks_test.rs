@@ -13,7 +13,7 @@ use bigtable_support::{
   options_keeping, row_prefix, run_on_another_runtime, snapshot, Env, Fixture, Id, Store, TableKind, RECORDED_STORE_ID,
 };
 use event_store_adapter_rs::bigtable::{
-  overwrite_bigtable_configuration_for_test, BigtableConfigurationRecord, BigtableTestHooks,
+  overwrite_bigtable_configuration_for_test, BigtableConfigurationRecord, BigtableRequestKind, BigtableTestHooks,
 };
 use event_store_adapter_rs::{
   AidString, BigtableOptions, EventStore, EventStoreError, JsonEventSerializer, JsonSnapshotSerializer, SeqNr,
@@ -57,6 +57,12 @@ struct Hooks {
   tail_calls: AtomicUsize,
   commit_calls: AtomicUsize,
   fixed_hash: Mutex<Option<u64>>,
+  on_tail: Mutex<Option<Action>>,
+  on_scan: Mutex<Option<Action>>,
+  scans: Mutex<Vec<(Option<SeqNr>, Vec<SeqNr>)>>,
+  candidates: Mutex<Vec<Vec<SeqNr>>>,
+  on_second_retirement: Mutex<Option<Action>>,
+  retirement_requests: AtomicUsize,
   on_previous: Mutex<Option<Action>>,
   on_commit: Mutex<Option<Action>>,
   on_read_events: Mutex<Option<Action>>,
@@ -116,6 +122,7 @@ impl BigtableTestHooks for Hooks {
   }
 
   fn journal_write_tail(&self, _: &AidString, _: SeqNr) -> Result<(), EventStoreError> {
+    Hooks::run(&self.on_tail);
     self.tail_calls.fetch_add(1, Ordering::SeqCst);
     if take_one(&self.tail_failures) {
       Err(failure(StorageOperation::Append))
@@ -138,8 +145,10 @@ impl BigtableTestHooks for Hooks {
     &self,
     _: &AidString,
     history: &[SeqNr],
-    _: Option<SeqNr>,
+    bound: Option<SeqNr>,
   ) -> Result<Vec<SeqNr>, EventStoreError> {
+    Hooks::run(&self.on_scan);
+    self.scans.lock().unwrap().push((bound, history.to_vec()));
     if take_one(&self.query_failures) {
       Err(failure(StorageOperation::Append))
     } else {
@@ -147,11 +156,22 @@ impl BigtableTestHooks for Hooks {
     }
   }
 
-  fn retention_delete(&self, _: &AidString, _: &[SeqNr]) -> Result<(), EventStoreError> {
+  fn retention_delete(&self, _: &AidString, candidates: &[SeqNr]) -> Result<(), EventStoreError> {
+    self.candidates.lock().unwrap().push(candidates.to_vec());
     if take_one(&self.delete_failures) {
       Err(failure(StorageOperation::Append))
     } else {
       Ok(())
+    }
+  }
+
+  fn before_request(&self, kind: BigtableRequestKind, _: Option<&str>) {
+    if kind == BigtableRequestKind::CheckAndMutateRow
+      && self.on_second_retirement.lock().unwrap().is_some()
+      && !self.candidates.lock().unwrap().is_empty()
+      && self.retirement_requests.fetch_add(1, Ordering::SeqCst) == 1
+    {
+      Hooks::run(&self.on_second_retirement);
     }
   }
 
@@ -937,4 +957,182 @@ async fn should_bigtable_configuration_that_differs_between_the_tables_or_from_t
       result.err()
     );
   }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tail {
+  Unwritten,
+  Active,
+  Retired,
+}
+
+async fn history_cells(env: &Env, id: &Id, n: u64, phase: &str) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+  let row = env
+    .raw_row(TableKind::Journal, &journal_key(&row_prefix(&id.aid(), None), n))
+    .await;
+  let latest = |family, qualifier| cells_in(&row, family, qualifier).first().map(|cell| cell.value.clone());
+  let state = latest("history", "state");
+  let envelope = latest("history", "envelope");
+  eprintln!("{phase} row={n} cells={row:?}");
+  if !row.is_empty() {
+    assert_eq!(latest("event", "envelope"), Some(expected_envelope_of(id, n)));
+    assert_eq!(latest("event", "has_snapshot"), Some(b"1".to_vec()));
+    assert!(state.is_some(), "materialized snapshot row must have a state");
+  }
+  (state, envelope)
+}
+
+fn active_history(n: u64) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+  (Some(b"active".to_vec()), Some(expected_snapshot_envelope_of(n)))
+}
+
+async fn fixed_bound_retention(tail: Tail) {
+  use std::sync::mpsc::channel;
+  use std::time::Duration;
+  let timeout = Duration::from_secs(60);
+  let (fixture, a, store) = setup(options_keeping(1)).await;
+  let id = Id::new("Order", "bt11");
+  eprintln!("case={tail:?} env={:?}", fixture.env());
+  fixture
+    .open(options_keeping(1))
+    .await
+    .unwrap()
+    .persist_event_and_snapshot(event(&id, 1), snapshot(1))
+    .await
+    .unwrap();
+
+  let (resume_b, resume) = channel();
+  let mut writer = None;
+  if tail == Tail::Unwritten {
+    Hooks::arm(&a.tail_failures);
+  } else if tail == Tail::Retired {
+    let (start_b, start) = channel();
+    let (paused_b, paused) = channel();
+    let env = fixture.env();
+    let id_b = id.clone();
+    writer = Some(std::thread::spawn(move || {
+      let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+      runtime.block_on(async move {
+        start.recv_timeout(timeout).unwrap();
+        let b = Arc::new(Hooks::default());
+        *b.on_second_retirement.lock().unwrap() = Some(Box::new(move || {
+          paused_b.send(()).unwrap();
+          resume.recv_timeout(timeout).unwrap();
+        }));
+        let store_b = open_with_hooks(&env, options_keeping(1), b.clone()).await;
+        store_b
+          .persist_event_and_snapshot(event(&id_b, 3), snapshot(3))
+          .await
+          .unwrap();
+        eprintln!(
+          "B scans={:?} candidates={:?}",
+          b.scans.lock().unwrap(),
+          b.candidates.lock().unwrap()
+        );
+        assert_eq!(*b.scans.lock().unwrap(), vec![(Some(3), vec![1, 2, 3])]);
+        assert_eq!(*b.candidates.lock().unwrap(), vec![vec![2, 1]]);
+      });
+    }));
+    let env = fixture.env();
+    let id_a = id.clone();
+    *a.on_tail.lock().unwrap() = Some(Box::new(move || {
+      start_b.send(()).unwrap();
+      paused.recv_timeout(timeout).unwrap();
+      run_on_another_runtime(move || async move {
+        let head = env.raw_row(TableKind::Head, &row_prefix(&id_a.aid(), None)).await;
+        assert_eq!(
+          only_value(&head, "head", "seq_nr"),
+          Some(bigtable_support::head_seq_nr_text(3))
+        );
+        assert_eq!(
+          only_value(&head, "snapshot", "current"),
+          Some(expected_snapshot_envelope_of(3))
+        );
+        assert_eq!(history_cells(&env, &id_a, 3, "pre-A").await, active_history(3));
+        assert_eq!(history_cells(&env, &id_a, 1, "pre-A").await, active_history(1));
+        assert_eq!(
+          history_cells(&env, &id_a, 2, "pre-A").await,
+          (Some(b"retired".to_vec()), None)
+        );
+      });
+    }));
+  }
+
+  let scan_env = fixture.env();
+  let scan_id = id.clone();
+  *a.on_scan.lock().unwrap() = Some(Box::new(move || {
+    run_on_another_runtime(move || async move {
+      assert_eq!(history_cells(&scan_env, &scan_id, 1, "scan-A").await, active_history(1));
+      let row2 = history_cells(&scan_env, &scan_id, 2, "scan-A").await;
+      assert_eq!(
+        row2,
+        match tail {
+          Tail::Unwritten => (None, None),
+          Tail::Active => active_history(2),
+          Tail::Retired => (Some(b"retired".to_vec()), None),
+        }
+      );
+    });
+  }));
+  store
+    .persist_event_and_snapshot(event(&id, 2), snapshot(2))
+    .await
+    .unwrap();
+  let row1 = history_cells(&fixture, &id, 1, "post-A").await;
+  let row2 = history_cells(&fixture, &id, 2, "post-A").await;
+  let events = store.get_events_by_id_since_seq_nr(&id, 1).await.unwrap();
+  let latest = store.get_latest_snapshot_by_id(&id).await.unwrap().unwrap();
+  let scans = a.scans.lock().unwrap().clone();
+  let candidates = a.candidates.lock().unwrap().clone();
+  eprintln!(
+    "A scans={scans:?} delete_calls={} candidates={candidates:?} events={events:?} latest={latest:?}",
+    candidates.len()
+  );
+  if let Some(writer) = writer {
+    resume_b.send(()).unwrap();
+    writer.join().unwrap();
+  }
+
+  let failures = captured_events().categories_of("event_store_adapter::retention", &id.aid());
+  eprintln!("retention notifications={failures:?}");
+  assert!(failures.is_empty());
+  let end = if tail == Tail::Retired { 3 } else { 2 };
+  assert_eq!(events, (1..=end).map(|n| event(&id, n)).collect::<Vec<_>>());
+  assert_eq!(latest.head_seq_nr(), end);
+  assert_eq!(latest.snapshot(), Some(&snapshot(end)));
+  let visible = if tail == Tail::Active { vec![1, 2] } else { vec![1] };
+  assert_eq!(scans, vec![(Some(2), visible)]);
+  let retired = (Some(b"retired".to_vec()), None);
+  assert_eq!(
+    row2,
+    match tail {
+      Tail::Retired => retired.clone(),
+      Tail::Active => active_history(2),
+      Tail::Unwritten => (None, None),
+    }
+  );
+  let expected = if tail == Tail::Retired {
+    (vec![], active_history(1))
+  } else {
+    (vec![vec![1]], retired)
+  };
+  assert_eq!((candidates, row1), expected, "BT-11 candidates and surviving row 1");
+}
+
+#[tokio::test]
+async fn should_bigtable_bt11_unwritten_tail() {
+  fixed_bound_retention(Tail::Unwritten).await;
+}
+
+#[tokio::test]
+async fn should_bigtable_bt11_active_tail() {
+  fixed_bound_retention(Tail::Active).await;
+}
+
+#[tokio::test]
+async fn should_bigtable_bt11_retired_tail() {
+  fixed_bound_retention(Tail::Retired).await;
 }
