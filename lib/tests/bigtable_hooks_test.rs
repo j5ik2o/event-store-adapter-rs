@@ -1136,3 +1136,77 @@ async fn should_bigtable_bt11_active_tail() {
 async fn should_bigtable_bt11_retired_tail() {
   fixed_bound_retention(Tail::Retired).await;
 }
+
+async fn append_with_existing_tail_state(state: Option<&[u8]>, id: &Id) -> (Fixture, Arc<Hooks>, Store) {
+  let (fixture, hooks, store) = setup(options_keeping(1)).await;
+  store
+    .persist_event_and_snapshot(event(id, 1), snapshot(1))
+    .await
+    .unwrap();
+  let key = journal_key(&row_prefix(&id.aid(), None), 2);
+  fixture
+    .raw_put(
+      TableKind::Journal,
+      &key,
+      "event",
+      "envelope",
+      0,
+      &expected_envelope_of(id, 2),
+    )
+    .await;
+  fixture
+    .raw_put(TableKind::Journal, &key, "event", "has_snapshot", 0, b"1")
+    .await;
+  if let Some(state) = state {
+    fixture
+      .raw_put(TableKind::Journal, &key, "history", "state", 0, state)
+      .await;
+  }
+  store
+    .persist_event_and_snapshot(event(id, 2), snapshot(2))
+    .await
+    .unwrap();
+  (fixture, hooks, store)
+}
+
+#[tokio::test]
+async fn should_bigtable_bt11_keep_last_active_history_when_tail_has_no_history_state() {
+  let id = Id::new("Order", "bt11-状態なし");
+  let (fixture, hooks, store) = append_with_existing_tail_state(None, &id).await;
+  assert_eq!(hooks.scans.lock().unwrap().last(), Some(&(Some(2), vec![1])));
+  assert!(hooks.candidates.lock().unwrap().is_empty());
+  assert_eq!(history_cells(&fixture, &id, 1, "post-A").await, active_history(1));
+  let row = fixture
+    .raw_row(TableKind::Journal, &journal_key(&row_prefix(&id.aid(), None), 2))
+    .await;
+  assert_eq!(
+    only_value(&row, "event", "envelope"),
+    Some(expected_envelope_of(&id, 2))
+  );
+  assert!(cells_in(&row, "history", "state").is_empty());
+  assert!(cells_in(&row, "history", "envelope").is_empty());
+  assert_eq!(store.history_view(&id.aid_string()).await.unwrap(), vec![1]);
+  assert_eq!(
+    store.get_events_by_id_since_seq_nr(&id, 1).await.unwrap(),
+    vec![event(&id, 1), event(&id, 2)]
+  );
+  let latest = store.get_latest_snapshot_by_id(&id).await.unwrap().unwrap();
+  assert_eq!(latest.head_seq_nr(), 2);
+  assert_eq!(latest.snapshot(), Some(&snapshot(2)));
+  assert!(captured_events()
+    .categories_of("event_store_adapter::retention", &id.aid())
+    .is_empty());
+}
+
+#[tokio::test]
+async fn should_bigtable_bt11_reject_an_unknown_tail_state_before_selecting_candidates() {
+  let id = Id::new("Order", "bt11-unknown");
+  let (fixture, hooks, store) = append_with_existing_tail_state(Some(b"unknown"), &id).await;
+  assert_eq!(
+    captured_events().categories_and_phases_of("event_store_adapter::retention", &id.aid()),
+    vec![("retention-failure".to_owned(), Some("retention-query".to_owned()))]
+  );
+  assert!(hooks.candidates.lock().unwrap().is_empty());
+  assert_eq!(history_cells(&fixture, &id, 1, "post-A").await, active_history(1));
+  assert!(store.history_view(&id.aid_string()).await.is_err());
+}
