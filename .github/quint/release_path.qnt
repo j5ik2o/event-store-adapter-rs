@@ -515,13 +515,14 @@ module release_path {
                 publishFailed: if (LEGACY.contains(v)) s.publishFailed else s.publishFailed.union(Set(v)) },
   }
 
-  // 11. 公開後の確認：1回ごとに時計が1進む。FAILED を読んだらすぐ失敗。上限まで返らなければ時間切れ
+  // 11. 公開後の確認：1 回目は今の時刻（t0）で照会し、未反映・処理中のまま次の回へ進むときだけ時計を 1 進める
+  //     （k 回目の照会は t0 + (k - 1)。実装の sleep の位置に合わせる：rs#386）。FAILED を読んだらすぐ失敗。上限まで返らなければ時間切れ
   action confirmPoll(v: int): bool = all {
     s.confirm.keys().contains(v),
     val st = s.confirm.get(v)
     all {
       st.status == Waiting,
-      val now = s.clock + 1
+      val now = s.clock
       val d = deployOf(s, v)
       val seen = d == Published and s.visibleAt.get(v) <= now
       val polled =
@@ -537,16 +538,18 @@ module release_path {
       val waitTimedOut = d == Processing and st.statusAttempts + 1 >= CONFIRM_ATTEMPTS
       // 待ちの手順が PUBLISHED を読むと、公開のジョブは成功で終わる
       val jobOk = if (d == Published) s.jobOk.union(Set(v)) else s.jobOk
+      // 次の照会へ待つ（sleep する）ときだけ時計を 1 進める
+      val nextClock = if (polled.status == Waiting and not(waitTimedOut)) now + 1 else now
       if (waitTimedOut and not(LEGACY.contains(v)))
-        s' = { ...s, clock: now, confirm: s.confirm.keys().exclude(Set(v)).mapBy(x => s.confirm.get(x)),
+        s' = { ...s, clock: nextClock, confirm: s.confirm.keys().exclude(Set(v)).mapBy(x => s.confirm.get(x)),
                publishFailed: s.publishFailed.union(Set(v)) }
       else if (waitTimedOut)
         // 移行前の版（LEGACY）は新しい公開のジョブ（resumePublishJob）を持たない。
         // publishFailed に入れず（portalResolveAt の FAILED の枝と揃える。入れると古い publish.yml が二重に出しうる：rs#385）、
         // confirm を whileProcessing の TimedOut として残す（scala#937）。回復は rerunConfirm で待ちに戻すか、FAILED 後の publishLegacy
-        s' = { ...s, clock: now,
+        s' = { ...s, clock: nextClock,
                confirm: s.confirm.put(v, { ...polled, status: TimedOut, whileProcessing: true, lastPoll: now }) }
-      else s' = { ...s, clock: now, jobOk: jobOk, confirm: s.confirm.put(v, { ...polled, lastPoll: now }) },
+      else s' = { ...s, clock: nextClock, jobOk: jobOk, confirm: s.confirm.put(v, { ...polled, lastPoll: now }) },
     },
   }
 

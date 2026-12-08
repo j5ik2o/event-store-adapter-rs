@@ -570,20 +570,36 @@ module confirmBoundaryTest {
   action published2(delay: int): bool =
     init.then(openReleasePR(2)).then(mergePR(0, 0)).then(tagJob(2)).then(publishJobAt(2, false, 0, delay))
 
-  // 最後（2 回目）の確認と同時に返し始める：確認できる（時間切れにしない）
+  // 1 回目（t0）の確認と同時に返し始める：1 回目で確認できる
+  run visibleAtTheFirstPollTest =
+    published2(0)
+      .then(confirmPoll(2))
+      .expect(s.confirm.get(2).status == Confirmed
+              and s.confirm.get(2).attempts == 1
+              and s.confirm.get(2).lastPoll == 0
+              and timeoutOnlyBeyondBudget and safety)
+
+  // 最後（2 回目、t0 + 1）の確認と同時に返し始める：1 回目は未反映、2 回目で確認できる（時間切れにしない）
   run visibleAtTheLastPollTest =
+    published2(1)
+      .then(confirmPoll(2))
+      .expect(s.confirm.get(2).status == Waiting and s.confirm.get(2).lastPoll == 0)
+      .then(confirmPoll(2))
+      .expect(s.confirm.get(2).status == Confirmed
+              and s.confirm.get(2).attempts == 2
+              and s.confirm.get(2).lastPoll == 1
+              and timeoutOnlyBeyondBudget and safety)
+
+  // 最後の確認のあと（t0 + 2）で返し始める：時間切れ。確認だけを再実行すれば確認できる（公開はしない）
+  run visibleAfterTheLastPollTest =
     published2(2)
       .then(confirmPoll(2))
       .then(confirmPoll(2))
-      .expect(s.confirm.get(2).status == Confirmed and timeoutOnlyBeyondBudget and safety)
-
-  // 最後の確認のあとで返し始める：時間切れ。確認だけを再実行すれば確認できる（公開はしない）
-  run visibleAfterTheLastPollTest =
-    published2(3)
-      .then(confirmPoll(2))
-      .then(confirmPoll(2))
-      .expect(s.confirm.get(2).status == TimedOut and timeoutOnlyBeyondBudget and safety)
+      .expect(s.confirm.get(2).status == TimedOut
+              and s.confirm.get(2).lastPoll == 1
+              and timeoutOnlyBeyondBudget and safety)
       .then(rerunConfirm(2))
+      .then(confirmPoll(2))
       .then(confirmPoll(2))
       .expect(s.confirm.get(2).status == Confirmed and s.duplicateAttempts == 0 and safety)
 }
@@ -662,14 +678,15 @@ module rsPathsTest {
       .expect(s.published.contains(2) and s.jobOk.contains(2) and s.confirm.get(2).status == Waiting)
       .then(githubRelease(2).fail())
 
-  // index の遅れ（3）が確認の上限（2）を超える → 時間切れ → 確認だけを再実行 → 見える → リリース。公開は1回だけ
+  // index の遅れ（2）が確認の上限（2 回、t0..t0+1）を超える → 時間切れ → 確認だけを再実行 → 見える → リリース。公開は1回だけ
   run rsIndexTimeoutThenRerunConfirmTest =
     taggedRelease
-      .then(publishJobAt(2, false, 0, 3))
+      .then(publishJobAt(2, false, 0, 2))
       .then(confirmPoll(2))
       .then(confirmPoll(2))
       .expect(s.confirm.get(2).status == TimedOut and s.published.contains(2) and safety)
       .then(rerunConfirm(2))
+      .then(confirmPoll(2))
       .then(confirmPoll(2))
       .expect(s.confirm.get(2).status == Confirmed)
       .then(githubRelease(2))
@@ -678,7 +695,7 @@ module rsPathsTest {
   // rsIndexTimeoutThenRerunConfirmTest の途中（時間切れ）で、リリースを作らない
   run rsIndexTimeoutRefused1Test =
     taggedRelease
-      .then(publishJobAt(2, false, 0, 3))
+      .then(publishJobAt(2, false, 0, 2))
       .then(confirmPoll(2))
       .then(confirmPoll(2))
       .expect(s.confirm.get(2).status == TimedOut)
@@ -753,6 +770,7 @@ module legacyTimeoutTest {
       .expect(deployOf(s, 1) == Published and not(isVisible(s, 1)) and not(requiredPublished(s)) and safety)
       .then(rerunConfirm(1))
       .then(confirmPoll(1))
+      .then(confirmPoll(1))
       .expect(s.confirm.get(1).status == Confirmed
               and isVisible(s, 1)
               and requiredPublished(s)
@@ -782,6 +800,7 @@ module legacyTimeoutTest {
       .then(publishLegacy(1))
       .then(portalResolveAt(1, true, 1))
       .then(confirmPoll(1))
+      .then(confirmPoll(1))
       .expect(s.confirm.get(1).status == Confirmed
               and isVisible(s, 1)
               and requiredPublished(s)
@@ -795,6 +814,7 @@ module legacyTimeoutTest {
       .then(8.reps(_ => confirmPoll(1)))
       .then(portalResolveAt(1, true, 1))
       .then(rerunConfirm(1))
+      .then(confirmPoll(1))
       .then(confirmPoll(1))
       .expect(requiredPublished(s) and safety)
       .then(openReleasePR(2))
