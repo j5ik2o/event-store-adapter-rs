@@ -132,5 +132,9 @@ Unlike dynamic-range specs that fail Apalache's constant-bound requirement (`Exp
 
 ## Criterion 4: CI Integration
 
-- **Random simulation & path tests**: `.github/quint/run-quint.sh` executes `dynamodb_occ.qnt` and `dynamodb_occ_test.qnt` alongside `release_path.qnt` in both `ci` (500 samples, invoked by `.github/workflows/ci.yml`'s `release-model` job) and `full` (default 3000 samples).
+- **Random simulation & path tests**: `.github/quint/run-quint.sh` executes `dynamodb_occ.qnt`, `dynamodb_occ_test.qnt`, and `dynamodb_occ_mbt.qnt` (`dynamodbOccMbt` / `dynamodbOccHighContentionMbt` with `--step=stepMbt`) alongside `release_path.qnt` in both `ci` (500 samples, invoked by `.github/workflows/ci.yml`'s `release-model` job) and `full` (default 3000 samples).
+- **Model-based testing against Rust (`quint-connect`)**: `dynamodb_occ_mbt.qnt` wraps `dynamodb_occ.qnt` via qualified import (`as occ`) with atomic `readLatestSnapshot` / `retryReadLatestSnapshot` transitions matching the public `EventStore::get_latest_snapshot_by_id` contract. The private workspace crate `quint-mbt/` (`event-store-adapter-quint-mbt-rs`) replays traces against `EventStoreForMemory` and `EventStoreForSqlite` (plus negative controls) in CI's `quint-mbt` job, and locally via:
+  ```sh
+  cargo test -p event-store-adapter-quint-mbt-rs --all-features -- --ignored --nocapture
+  ```
 - **Apalache symbolic verification**: `quint-verify.json` registers `dynamodbOccVerify` (`max_steps: 5`, `timeout_sec: 300`), `dynamodbOccContentionVerify` (`max_steps: 4`, `timeout_sec: 300`), and `dynamodbOccRetryVerify` (`max_steps: 4`, `timeout_sec: 300`), executed by `.github/workflows/quint-verify.yml`.

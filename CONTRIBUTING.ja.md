@@ -19,6 +19,7 @@
 | `migration-cli` | `event-store-adapter-migration-rs` | v3 のデータを移行するコマンドラインの道具 |
 | `api-surface/check` | `event-store-adapter-api-surface-rs` | 公開 API が、共通契約の求める形をしているかを確かめる |
 | `api-surface/fixtures` | `event-store-adapter-api-surface-fixtures-rs` | 照合の否定の試験で使う、形をわざとずらした定義 |
+| `quint-mbt` | `event-store-adapter-quint-mbt-rs` | `.github/quint/dynamodb_occ_mbt.qnt` のトレースを `quint-connect` で `EventStore` 実装へ再生する |
 
 ## 共通の契約と決定
 
@@ -64,7 +65,8 @@ CI（`.github/workflows/ci.yml`）は、`main` への push と日次の定期実
 |:--|:--|:--|
 | `lint` | 適合テストデータ、固定したファイルの SHA-256、`tools/user-docs/check.py`、nightly の rustfmt | 要らない |
 | `release-control` | `.github/tests/` にあるリリース用のスクリプトとワークフローの試験（決まった例、Hypothesis の性質、2つのリリースのワークフローの手元での実行）と actionlint | 要らない |
-| `release-model` | リリースの経路の Quint のモデル（`.github/quint/run-quint.sh ci`） | 要らない |
+| `release-model` | Quint のモデル（`.github/quint/run-quint.sh ci`） | 要らない |
+| `quint-mbt` | `quint-connect` による `EventStoreForMemory`・`EventStoreForSqlite` のモデルベース試験 | 要らない |
 | `test-lib` | すべての feature を有効にしたライブラリの全試験 | 要る |
 | `test-conformance-migration` | すべての feature を有効にした、適合の実行器と移行 CLI の試験 | 要る |
 | `api-surface` | 固定した nightly での、公開 API の形 | 要らない |
@@ -72,7 +74,7 @@ CI（`.github/workflows/ci.yml`）は、`main` への push と日次の定期実
 | `clippy` | 同じ 8 つの feature の組での、警告を拒否した clippy | 要らない |
 | `conformance` | 保存先ごとの適合テストデータ: `memory`、`dynamodb`、`sqlite`、`spanner`、`bigtable` | `dynamodb`、`spanner`、`bigtable` だけ要る |
 | `audit` | `cargo deny check advisories licenses` | 要らない |
-| `CI Success` | `lint`、`test-lib`、`test-conformance-migration`、`api-surface`、`feature-matrix`、`clippy`、`release-control`、`release-model`、`conformance`、`aislop` をまとめる。`audit` は含まない | 要らない |
+| `CI Success` | `lint`、`test-lib`、`test-conformance-migration`、`api-surface`、`feature-matrix`、`clippy`、`release-control`、`release-model`、`quint-mbt`、`conformance`、`aislop` をまとめる。`audit` は含まない | 要らない |
 
 CI をもとにした代表的なローカルコマンドを並べます。コマンドと feature の組み合わせの全体は [CI のワークフロー](.github/workflows/ci.yml) にあり、feature-matrix と clippy の構成は下にも説明しています。`cargo +nightly fmt --all -- --check` は、`lint` のジョブが nightly のツールチェーンで実行する `cargo fmt -- --check` を、`AGENTS.md` が示す形にしたものです。`audit` のジョブは、cargo-deny の action を通して `cargo deny check advisories licenses` を実行します。
 
@@ -90,6 +92,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo run -p event-store-adapter-conformance-rs --release -- --backend memory --data conformance --report conformance-report-memory.json --require-all
 python3 -m unittest discover -s .github/tests -p 'test_*.py' -v
 bash .github/quint/run-quint.sh ci
+cargo test -p event-store-adapter-quint-mbt-rs --all-features -- --ignored --nocapture
 actionlint -shellcheck=''
 cargo deny check advisories licenses
 ```

@@ -36,6 +36,7 @@ OCC_NEGATIVE=(
   replayFromHeadBug:replayConsistency
 )
 OCC_TESTS=(dynamodbOccPathsTest dynamodbOccVerifyPathsTest replayFromHeadBugTest)
+OCC_MBT_POSITIVE=(dynamodbOccMbt dynamodbOccHighContentionMbt)
 
 if [[ "$mode" == ci ]]; then
   samples=500
@@ -57,6 +58,7 @@ trap 'rm -f "$log"' EXIT
 "${Q[@]}" typecheck release_path_test.qnt
 "${Q[@]}" typecheck dynamodb_occ.qnt
 "${Q[@]}" typecheck dynamodb_occ_test.qnt
+"${Q[@]}" typecheck dynamodb_occ_mbt.qnt
 echo "typecheck: ok"
 for main in "${TESTS[@]}"; do
   echo "## quint test ${main}"
@@ -119,6 +121,16 @@ for item in "${OCC_NEGATIVE[@]}"; do
     grep -E '^\[violation\]' "$log"
   else
     echo "expected a violation of ${invariant} in ${main}, found none"
+    tail -n 40 "$log"
+    failed=1
+  fi
+done
+for main in "${OCC_MBT_POSITIVE[@]}"; do
+  echo "## dynamodb_occ_mbt:${main}  (expect: no violation of safety)"
+  if "${Q[@]}" run dynamodb_occ_mbt.qnt --main="$main" --step=stepMbt --invariant=safety --max-samples="$samples" \
+    --max-steps="$STEPS" --seed="$SEED" > "$log" 2>&1 && grep -qE '^\[ok\]' "$log"; then
+    grep -E '^\[ok\]' "$log"
+  else
     tail -n 40 "$log"
     failed=1
   fi

@@ -77,6 +77,33 @@ jobs:
           QUINT: npx --yes @informalsystems/quint@0.32.0
           QUINT_HOME: ${{ runner.temp }}/quint-home
         run: bash .github/quint/run-quint.sh ci
+  quint-mbt:
+    name: quint-mbt
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *merge-for-edit
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.22.3'
+      - name: Fetch the Quint evaluator
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/quint/fetch-evaluator.sh "${RUNNER_TEMP}/quint-home"
+      - name: Install Quint CLI on PATH
+        run: |
+          npm install --prefix "${RUNNER_TEMP}/quint-cli" @informalsystems/quint@0.32.0
+          echo "${RUNNER_TEMP}/quint-cli/node_modules/.bin" >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+      - name: Run quint-connect MBT suite (Memory + SQLite)
+        env:
+          QUINT_HOME: ${{ runner.temp }}/quint-home
+        run: |
+          quint --version
+          cargo test -p event-store-adapter-quint-mbt-rs --all-features -- --ignored --nocapture
   lint:
     timeout-minutes: 5
     runs-on: ubuntu-latest
@@ -349,13 +376,14 @@ jobs:
     timeout-minutes: 2
     name: CI Success
     runs-on: ubuntu-latest
-    needs: [lint, test-lib, test-conformance-migration, api-surface, feature-matrix, clippy, release-control, release-model, conformance, aislop]
+    needs: [lint, test-lib, test-conformance-migration, api-surface, feature-matrix, clippy, release-control, release-model, quint-mbt, conformance, aislop]
     if: always()
     steps:
       - name: Check CI results
         env:
           RELEASE_CONTROL_RESULT: ${{ needs.release-control.result }}
           RELEASE_MODEL_RESULT: ${{ needs.release-model.result }}
+          QUINT_MBT_RESULT: ${{ needs.quint-mbt.result }}
           LINT_RESULT: ${{ needs.lint.result }}
           TEST_LIB_RESULT: ${{ needs.test-lib.result }}
           TEST_CONFORMANCE_MIGRATION_RESULT: ${{ needs.test-conformance-migration.result }}
@@ -369,8 +397,8 @@ jobs:
                 "$TEST_CONFORMANCE_MIGRATION_RESULT" != "success" || "$API_SURFACE_RESULT" != "success" || \
                 "$FEATURE_MATRIX_RESULT" != "success" || "$CLIPPY_RESULT" != "success" || \
                 "$RELEASE_CONTROL_RESULT" != "success" || "$RELEASE_MODEL_RESULT" != "success" || \
-                "$CONFORMANCE_RESULT" != "success" || \
+                "$QUINT_MBT_RESULT" != "success" || "$CONFORMANCE_RESULT" != "success" || \
                 "$AISLOP_RESULT" != "success" ]]; then
-            echo "CI did not succeed: lint=$LINT_RESULT, test-lib=$TEST_LIB_RESULT, test-conformance-migration=$TEST_CONFORMANCE_MIGRATION_RESULT, api-surface=$API_SURFACE_RESULT, feature-matrix=$FEATURE_MATRIX_RESULT, clippy=$CLIPPY_RESULT, release-control=$RELEASE_CONTROL_RESULT, release-model=$RELEASE_MODEL_RESULT, conformance=$CONFORMANCE_RESULT, aislop=$AISLOP_RESULT"
+            echo "CI did not succeed: lint=$LINT_RESULT, test-lib=$TEST_LIB_RESULT, test-conformance-migration=$TEST_CONFORMANCE_MIGRATION_RESULT, api-surface=$API_SURFACE_RESULT, feature-matrix=$FEATURE_MATRIX_RESULT, clippy=$CLIPPY_RESULT, release-control=$RELEASE_CONTROL_RESULT, release-model=$RELEASE_MODEL_RESULT, quint-mbt=$QUINT_MBT_RESULT, conformance=$CONFORMANCE_RESULT, aislop=$AISLOP_RESULT"
             exit 1
           fi
