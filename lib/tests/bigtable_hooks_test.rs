@@ -991,7 +991,7 @@ async fn fixed_bound_retention(tail: Tail) {
   use std::time::Duration;
   let timeout = Duration::from_secs(60);
   let (fixture, a, store) = setup(options_keeping(1)).await;
-  let id = Id::new("Order", "bt11");
+  let id = Id::new("Order", &format!("bt11-{tail:?}"));
   eprintln!("case={tail:?} env={:?}", fixture.env());
   fixture
     .open(options_keeping(1))
@@ -1001,13 +1001,12 @@ async fn fixed_bound_retention(tail: Tail) {
     .await
     .unwrap();
 
-  let (resume_b, resume) = channel();
   let mut writer = None;
   if tail == Tail::Unwritten {
     Hooks::arm(&a.tail_failures);
   } else if tail == Tail::Retired {
     let (start_b, start) = channel();
-    let (paused_b, paused) = channel();
+    let (done_b, b_done) = channel();
     let env = fixture.env();
     let id_b = id.clone();
     writer = Some(std::thread::spawn(move || {
@@ -1018,10 +1017,7 @@ async fn fixed_bound_retention(tail: Tail) {
       runtime.block_on(async move {
         start.recv_timeout(timeout).unwrap();
         let b = Arc::new(Hooks::default());
-        *b.on_second_retirement.lock().unwrap() = Some(Box::new(move || {
-          paused_b.send(()).unwrap();
-          resume.recv_timeout(timeout).unwrap();
-        }));
+        Hooks::arm(&b.delete_failures);
         let store_b = open_with_hooks(&env, options_keeping(1), b.clone()).await;
         store_b
           .persist_event_and_snapshot(event(&id_b, 3), snapshot(3))
@@ -1033,15 +1029,25 @@ async fn fixed_bound_retention(tail: Tail) {
           b.candidates.lock().unwrap()
         );
         assert_eq!(*b.scans.lock().unwrap(), vec![(Some(3), vec![1, 2, 3])]);
-        assert_eq!(*b.candidates.lock().unwrap(), vec![vec![2, 1]]);
+        assert_eq!(*b.candidates.lock().unwrap(), vec![vec![1, 2]]);
+        done_b.send(()).unwrap();
       });
     }));
     let env = fixture.env();
     let id_a = id.clone();
     *a.on_tail.lock().unwrap() = Some(Box::new(move || {
       start_b.send(()).unwrap();
-      paused.recv_timeout(timeout).unwrap();
+      b_done.recv_timeout(timeout).unwrap();
       run_on_another_runtime(move || async move {
+        assert_eq!(
+          captured_events().categories_and_phases_of("event_store_adapter::retention", &id_a.aid()),
+          vec![("retention-failure".to_owned(), Some("retention-delete".to_owned()))]
+        );
+        assert_eq!(history_cells(&env, &id_a, 1, "post-B").await, active_history(1));
+        assert_eq!(history_cells(&env, &id_a, 2, "post-B").await, active_history(2));
+        env
+          .raw_retire_history(&journal_key(&row_prefix(&id_a.aid(), None), 2))
+          .await;
         let head = env.raw_row(TableKind::Head, &row_prefix(&id_a.aid(), None)).await;
         assert_eq!(
           only_value(&head, "head", "seq_nr"),
@@ -1092,18 +1098,26 @@ async fn fixed_bound_retention(tail: Tail) {
     candidates.len()
   );
   if let Some(writer) = writer {
-    resume_b.send(()).unwrap();
     writer.join().unwrap();
   }
 
   let failures = captured_events().categories_of("event_store_adapter::retention", &id.aid());
   eprintln!("retention notifications={failures:?}");
-  assert!(failures.is_empty());
+  let expected_failures = if tail == Tail::Retired {
+    vec!["retention-failure".to_string()]
+  } else {
+    vec![]
+  };
+  assert_eq!(failures, expected_failures);
   let end = if tail == Tail::Retired { 3 } else { 2 };
   assert_eq!(events, (1..=end).map(|n| event(&id, n)).collect::<Vec<_>>());
   assert_eq!(latest.head_seq_nr(), end);
   assert_eq!(latest.snapshot(), Some(&snapshot(end)));
-  let visible = if tail == Tail::Active { vec![1, 2] } else { vec![1] };
+  let visible = match tail {
+    Tail::Active => vec![1, 2],
+    Tail::Unwritten => vec![1],
+    Tail::Retired => vec![],
+  };
   assert_eq!(scans, vec![(Some(2), visible)]);
   let retired = (Some(b"retired".to_vec()), None);
   assert_eq!(
