@@ -16,6 +16,7 @@ use googleapis_tonic_google_bigtable_v2::google::bigtable::v2::{
   column_range, value_range, CheckAndMutateRowRequest, ColumnRange, Mutation, ReadRowsRequest, ReadRowsResponse,
   RowFilter, RowRange, RowSet, ValueRange,
 };
+use tonic::metadata::{Ascii, MetadataKey, MetadataValue};
 use tonic::transport::Channel;
 
 use super::auth::Authorizer;
@@ -25,6 +26,17 @@ use crate::error::{EventStoreError, StorageOperation};
 
 /// 受信するメッセージの大きさの上限。封筒の上限の最大（8MiB）を持つ行を、head の行（イベントとスナップショット）として読める大きさ。
 const MAX_DECODING_MESSAGE_SIZE: usize = 256 * 1024 * 1024;
+
+/// 逆順レンジ読み取りの 1 ページあたり上限行数。
+pub(super) const MAX_REVERSE_PAGE_SIZE: i64 = 1024;
+
+/// Cloud Bigtable のリバーススキャン機能ヘッダのメタデータキー名。
+const BIGTABLE_FEATURES_HEADER: &str = "bigtable-features";
+
+/// Cloud Bigtable は `bigtable-features` に websafe-base64 エンコードされた `FeatureFlags` を要求する。
+/// `google.bigtable.v2.FeatureFlags { reverse_scans: true }` の protobuf `[0x08, 0x01]` は
+/// websafe-base64 で `"CAE="`（`+`/`/` を含まないため標準 Base64 とも同値）。
+const BIGTABLE_FEATURES_REVERSE_SCANS: &str = "CAE=";
 
 // ---------------------------------------------------------------------------
 // 列ファミリと列修飾子（4 章）
@@ -337,6 +349,30 @@ impl RowCollector {
     }
   }
 
+  /// 逆順読み取りの途中で流れが終わったときに呼ぶ。途中の行を捨ててから進捗を確認する。
+  ///
+  /// 前回の再開から 1 行も完成していなければ、同じ要求を繰り返さず保存先エラーにする（不完全なページを範囲終端と誤認させない）。
+  pub(super) fn interrupt_reverse(&mut self, limit: i64, start: &[u8]) -> Result<ReverseResume, EventStoreError> {
+    self.current = None;
+    self.pending = None;
+    let progressed = std::mem::take(&mut self.completed_since_resume);
+    let Some(last_key) = self.last_completed_key.as_ref().filter(|_| progressed) else {
+      return Err(invalid(
+        self.operation,
+        "the reverse read was interrupted without completing any row",
+      ));
+    };
+    let completed = i64::try_from(self.rows.len()).unwrap_or(i64::MAX);
+    let remaining = limit - completed;
+    if remaining <= 0 || last_key.as_slice() <= start {
+      return Ok(ReverseResume::Done);
+    }
+    Ok(ReverseResume::Continue {
+      end_key_open: last_key.clone(),
+      remaining_limit: remaining,
+    })
+  }
+
   /// 流れが正常に終わったときに呼ぶ。未完成の行が残っていれば、結果に入れず保存先エラーにする。
   pub(crate) fn finish(self) -> Result<Vec<AssembledRow>, EventStoreError> {
     if self.current.is_some() || self.pending.is_some() {
@@ -344,6 +380,18 @@ impl RowCollector {
     }
     Ok(self.rows)
   }
+}
+
+/// 逆順読み取りの途中切断後の再開方針。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ReverseResume {
+  /// 残りの範囲と件数で再開する。
+  Continue {
+    end_key_open: Vec<u8>,
+    remaining_limit: i64,
+  },
+  /// 既に上限件数へ達したか下限に到達したため、そのまま完了できる。
+  Done,
 }
 
 // ---------------------------------------------------------------------------
@@ -358,6 +406,8 @@ pub(crate) struct TableTarget {
   pub(crate) table_name: String,
   pub(crate) app_profile_id: String,
   pub(crate) authorizer: Authorizer,
+  bigtable_features_key: MetadataKey<Ascii>,
+  bigtable_features: MetadataValue<Ascii>,
 }
 
 impl std::fmt::Debug for TableTarget {
@@ -384,6 +434,8 @@ impl TableTarget {
       table_name,
       app_profile_id: app_profile_id.to_string(),
       authorizer,
+      bigtable_features_key: MetadataKey::from_static(BIGTABLE_FEATURES_HEADER),
+      bigtable_features: MetadataValue::from_static(BIGTABLE_FEATURES_REVERSE_SCANS),
     }
   }
 
@@ -406,7 +458,10 @@ impl TableTarget {
     };
     let request = self.authorizer.authorize(request, operation).await?;
     #[cfg(feature = "test-hooks")]
-    self.authorizer.observe(BigtableRequestKind::ReadRows, &request);
+    {
+      self.authorizer.observe(BigtableRequestKind::ReadRows, &request);
+      self.authorizer.observe_read_rows(false, 0, &request);
+    }
     let mut stream = self
       .client
       .clone()
@@ -447,7 +502,10 @@ impl TableTarget {
       };
       let request = self.authorizer.authorize(request, operation).await?;
       #[cfg(feature = "test-hooks")]
-      self.authorizer.observe(BigtableRequestKind::ReadRows, &request);
+      {
+        self.authorizer.observe(BigtableRequestKind::ReadRows, &request);
+        self.authorizer.observe_read_rows(false, 0, &request);
+      }
       let mut stream = self
         .client
         .clone()
@@ -470,6 +528,85 @@ impl TableTarget {
     }
   }
 
+  fn build_reverse_request(
+    &self,
+    start: Vec<u8>,
+    end_key: EndKey,
+    filter: RowFilter,
+    rows_limit: i64,
+  ) -> ReadRowsRequest {
+    ReadRowsRequest {
+      table_name: self.table_name.clone(),
+      app_profile_id: self.app_profile_id.clone(),
+      rows: Some(RowSet {
+        row_keys: vec![],
+        row_ranges: vec![RowRange {
+          start_key: Some(StartKey::StartKeyClosed(start)),
+          end_key: Some(end_key),
+        }],
+      }),
+      filter: Some(filter),
+      rows_limit,
+      reversed: true,
+      ..Default::default()
+    }
+  }
+
+  /// 範囲 `[start, end)` の行を、行キーの降順で最大 `limit` 行読む。`limit` は `1..=MAX_REVERSE_PAGE_SIZE` に限る。
+  /// 流れが途中で終わったら、最後に完成した行より小さいキーから残り件数分だけ再開する。
+  pub(super) async fn read_range_reverse(
+    &self,
+    start: Vec<u8>,
+    end: Vec<u8>,
+    filter: RowFilter,
+    limit: i64,
+    operation: StorageOperation,
+  ) -> Result<Vec<AssembledRow>, EventStoreError> {
+    if limit <= 0 || limit > MAX_REVERSE_PAGE_SIZE {
+      return Err(invalid(operation, "reverse range read limit must be in 1..=1024"));
+    }
+    let mut collector = RowCollector::new().with_operation(operation);
+    let mut end_key = EndKey::EndKeyOpen(end);
+    let mut remaining_limit = limit;
+    loop {
+      let message = self.build_reverse_request(start.clone(), end_key.clone(), filter.clone(), remaining_limit);
+      let mut request = self.authorizer.authorize(message, operation).await?;
+      request
+        .metadata_mut()
+        .insert(self.bigtable_features_key.clone(), self.bigtable_features.clone());
+      #[cfg(feature = "test-hooks")]
+      {
+        self.authorizer.observe(BigtableRequestKind::ReadRows, &request);
+        self.authorizer.observe_read_rows(true, remaining_limit, &request);
+      }
+      let mut stream = self
+        .client
+        .clone()
+        .read_rows(request)
+        .await
+        .map_err(|status| storage(operation, status))?
+        .into_inner();
+      loop {
+        match stream.message().await {
+          Ok(Some(response)) => collector.feed(response)?,
+          Ok(None) => return collector.finish(),
+          Err(status) => match collector.interrupt_reverse(limit, &start) {
+            Ok(ReverseResume::Continue {
+              end_key_open,
+              remaining_limit: next_limit,
+            }) => {
+              end_key = EndKey::EndKeyOpen(end_key_open);
+              remaining_limit = next_limit;
+              break;
+            }
+            Ok(ReverseResume::Done) => return collector.finish(),
+            Err(_) => return Err(storage(operation, status)),
+          },
+        }
+      }
+    }
+  }
+
   /// 条件付き更新（CheckAndMutateRow）を 1 回だけ送る。条件を満たしたかを返す。再送しない。
   pub(crate) async fn check_and_mutate(
     &self,
@@ -479,6 +616,8 @@ impl TableTarget {
     false_mutations: Vec<Mutation>,
     operation: StorageOperation,
   ) -> Result<bool, EventStoreError> {
+    #[cfg(feature = "test-hooks")]
+    let observed_key = row_key.clone();
     let request = CheckAndMutateRowRequest {
       table_name: self.table_name.clone(),
       app_profile_id: self.app_profile_id.clone(),
@@ -499,7 +638,12 @@ impl TableTarget {
       .check_and_mutate_row(request)
       .await
       .map_err(|status| storage(operation, status))?;
-    Ok(response.into_inner().predicate_matched)
+    let predicate_matched = response.into_inner().predicate_matched;
+    #[cfg(feature = "test-hooks")]
+    self
+      .authorizer
+      .observe_after_check_and_mutate(&observed_key, predicate_matched);
+    Ok(predicate_matched)
   }
 
   /// 1 行への変更（MutateRow）を 1 回だけ送る。

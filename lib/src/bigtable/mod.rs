@@ -123,6 +123,10 @@ pub trait BigtableTestHooks: std::fmt::Debug + Send + Sync {
   /// 要求を送る直前に呼ぶ。`kind` は要求の種類、`authorization` は要求に付けた `authorization` の値（付けていなければ `None`）。
   /// トークンの取得元が失敗した要求と、メタデータの値にできないトークンの要求は送らないので、呼ばない。
   fn before_request(&self, _kind: BigtableRequestKind, _authorization: Option<&str>) {}
+  /// `ReadRows` 要求を送る直前に、逆順フラグ・行数上限・`bigtable-features` メタデータ値を知らせる。
+  fn on_read_rows(&self, _reversed: bool, _rows_limit: i64, _bigtable_features: Option<&str>) {}
+  /// `CheckAndMutateRow` の正常応答を受け取った直後、呼び出し元へ返す直前に呼ぶ。エラー時は呼ばない。
+  fn after_check_and_mutate(&self, _row_key: &[u8], _predicate_matched: bool) {}
 }
 
 /// データ API と管理 API の接続。

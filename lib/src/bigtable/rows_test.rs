@@ -213,3 +213,84 @@ fn should_collector_report_a_storage_error_when_a_request_is_interrupted_without
 
   assert!(matches!(result, Err(EventStoreError::Storage { .. })), "{result:?}");
 }
+
+#[test]
+fn should_interrupt_reverse_resume_until_limit_or_start_and_reject_zero_progress() {
+  let mut collector = RowCollector::new();
+  collector
+    .feed(response(vec![first_chunk(b"row-5", "event", b"envelope", b"par", 6)]))
+    .unwrap();
+  assert!(
+    matches!(
+      collector.interrupt_reverse(5, b"row-1"),
+      Err(EventStoreError::Storage { .. })
+    ),
+    "初回 RPC で 0 行完成のまま切断されたら保存先エラー"
+  );
+
+  let mut collector = RowCollector::new();
+  collector.feed(response(complete_row(b"row-5", b"a"))).unwrap();
+  collector.feed(response(complete_row(b"row-4", b"b"))).unwrap();
+  collector
+    .feed(response(vec![first_chunk(b"row-3", "event", b"envelope", b"par", 6)]))
+    .unwrap();
+  assert_eq!(
+    collector.interrupt_reverse(5, b"row-1").unwrap(),
+    ReverseResume::Continue {
+      end_key_open: b"row-4".to_vec(),
+      remaining_limit: 3,
+    }
+  );
+  assert!(
+    matches!(
+      collector.interrupt_reverse(5, b"row-1"),
+      Err(EventStoreError::Storage { .. })
+    ),
+    "再開 RPC で 0 行完成のまま再切断されたら無限再試行せず保存先エラー"
+  );
+
+  let mut collector = RowCollector::new();
+  collector.feed(response(complete_row(b"row-5", b"a"))).unwrap();
+  collector.feed(response(complete_row(b"row-4", b"b"))).unwrap();
+  collector
+    .feed(response(vec![first_chunk(b"row-3", "event", b"envelope", b"par", 6)]))
+    .unwrap();
+  assert_eq!(collector.interrupt_reverse(2, b"row-1").unwrap(), ReverseResume::Done);
+  let rows = collector.finish().expect("Done 後は未完成行が捨てられ finish できる");
+  assert_eq!(rows.len(), 2);
+
+  let mut collector = RowCollector::new();
+  collector.feed(response(complete_row(b"row-1", b"a"))).unwrap();
+  collector
+    .feed(response(vec![first_chunk(b"row-0", "event", b"envelope", b"par", 6)]))
+    .unwrap();
+  assert_eq!(collector.interrupt_reverse(5, b"row-1").unwrap(), ReverseResume::Done);
+  let rows = collector.finish().expect("下限到達の Done 後も finish できる");
+  assert_eq!(rows.len(), 1);
+}
+
+#[tokio::test]
+async fn should_read_range_reverse_reject_out_of_range_limits_before_sending_rpc() {
+  let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+  let target = TableTarget::new(
+    channel,
+    "projects/p/instances/i/tables/journal".to_string(),
+    "",
+    Authorizer::default(),
+  );
+  for invalid_limit in [0, -1, MAX_REVERSE_PAGE_SIZE + 1] {
+    let result = target
+      .read_range_reverse(
+        b"a".to_vec(),
+        b"z".to_vec(),
+        latest_cell(),
+        invalid_limit,
+        StorageOperation::Append,
+      )
+      .await;
+    assert!(
+      matches!(result, Err(EventStoreError::Storage { .. })),
+      "limit={invalid_limit}: {result:?}"
+    );
+  }
+}

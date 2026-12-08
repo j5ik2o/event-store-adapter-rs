@@ -111,6 +111,26 @@ impl Authorizer {
       hooks.before_request(kind, authorization);
     }
   }
+
+  /// 送る直前の `ReadRows` 要求の逆順フラグ・行数上限・`bigtable-features` メタデータをフックへ知らせる。
+  #[cfg(feature = "test-hooks")]
+  pub(super) fn observe_read_rows<T>(&self, reversed: bool, rows_limit: i64, request: &tonic::Request<T>) {
+    if let Some(hooks) = &self.hooks {
+      let features = request
+        .metadata()
+        .get("bigtable-features")
+        .and_then(|value| value.to_str().ok());
+      hooks.on_read_rows(reversed, rows_limit, features);
+    }
+  }
+
+  /// `CheckAndMutateRow` の正常応答を受け取った直後、呼び出し元へ返す直前にフックへ知らせる。エラー時は呼ばない。
+  #[cfg(feature = "test-hooks")]
+  pub(super) fn observe_after_check_and_mutate(&self, row_key: &[u8], predicate_matched: bool) {
+    if let Some(hooks) = &self.hooks {
+      hooks.after_check_and_mutate(row_key, predicate_matched);
+    }
+  }
 }
 
 #[cfg(test)]

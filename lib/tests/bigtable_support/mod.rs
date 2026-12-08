@@ -19,7 +19,7 @@ use event_store_adapter_rs::{
 };
 use event_store_adapter_test_utils_rs::{bigtable, docker};
 use googleapis_tonic_google_bigtable_v2::google::bigtable::v2::bigtable_client::BigtableClient;
-use googleapis_tonic_google_bigtable_v2::google::bigtable::v2::mutation::{DeleteFromRow, SetCell};
+use googleapis_tonic_google_bigtable_v2::google::bigtable::v2::mutation::{DeleteFromColumn, DeleteFromRow, SetCell};
 use googleapis_tonic_google_bigtable_v2::google::bigtable::v2::read_rows_response::cell_chunk::RowStatus;
 use googleapis_tonic_google_bigtable_v2::google::bigtable::v2::row_range::{EndKey, StartKey};
 use googleapis_tonic_google_bigtable_v2::google::bigtable::v2::{
@@ -534,5 +534,44 @@ impl Env {
       })
       .await
       .expect("MutateRow を送れる");
+  }
+
+  /// journal の 1 行の履歴を直接 `retired` にする（`history:envelope` 削除 + `history:state` 置換、試験用）。
+  pub async fn raw_retire_history(&self, key: &[u8]) {
+    use googleapis_tonic_google_bigtable_v2::google::bigtable::v2::mutation::Mutation as MutationKind;
+    self
+      .raw_client()
+      .await
+      .mutate_row(MutateRowRequest {
+        table_name: self.table_path(TableKind::Journal),
+        row_key: key.to_vec(),
+        mutations: vec![
+          Mutation {
+            mutation: Some(MutationKind::DeleteFromColumn(DeleteFromColumn {
+              family_name: "history".to_string(),
+              column_qualifier: b"envelope".to_vec(),
+              time_range: None,
+            })),
+          },
+          Mutation {
+            mutation: Some(MutationKind::DeleteFromColumn(DeleteFromColumn {
+              family_name: "history".to_string(),
+              column_qualifier: b"state".to_vec(),
+              time_range: None,
+            })),
+          },
+          Mutation {
+            mutation: Some(MutationKind::SetCell(SetCell {
+              family_name: "history".to_string(),
+              column_qualifier: b"state".to_vec(),
+              timestamp_micros: 0,
+              value: b"retired".to_vec(),
+            })),
+          },
+        ],
+        ..Default::default()
+      })
+      .await
+      .expect("MutateRow で履歴を retired にできる");
   }
 }

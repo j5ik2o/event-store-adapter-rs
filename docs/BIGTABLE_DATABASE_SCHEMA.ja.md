@@ -181,9 +181,9 @@ snapshot = 0x01 || U64(seq_nr)
 
 `keep_snapshot_count`は、`RetentionSettings::current_only()`なら`null`、`keep_latest(n)`なら`n`です。`null`なら履歴を保持せず、`snapshot:current`だけがsnapshotを持ちます。`n`なら、履歴は、集約のjournalの行にある`active`な`history`のセルと、まだjournalの行にないheadの今のsnapshotの組です。つまり、headのsnapshotも`n`件に数えます。`snapshot:current`は、保持の処理で削除しません。
 
-snapshotを伴う追記が確定した後、storeはheadの位置`h`を固定し、集約のjournalの行を`P || U64BE(1)`から`P || U64BE(h + 1)`の手前まで読んで、`history:state`が`active`の行を一覧にします。`h`がsnapshotを伴い、まだ行がない場合は、`h`も一覧に加えます。`retired`の行を`active`に戻すことはありません。新しい`n`件を残し、それより古い各行は、`history:state`がまだ`active`のときだけ成功する1回の条件付きの書き込みで退役させます。`history:envelope`を削除し、`history:state`を`retired`にします。`event`のセルは残します。読むのは状態の列だけなので、履歴のpayloadは転送しません。
+snapshotを伴う追記が確定した後、storeはheadの位置`h`を固定し、集約のjournalの範囲`[P || U64BE(1), P || U64BE(h + 1))`を逆順ページング（`ReadRowsRequest.reversed = true`および`bigtable-features`の`reverse_scans = true`。Cloud Bigtableのリバーススキャンは2023-12-13 GA）で`h`から最初の`retired`行または`seq_nr = 1`まで走査し、`history:state`が`active`の行を一覧にします。初期ページサイズは`min(n + 2, 1024)`であり、定常時はjournalの長さによらず`n + 2`行の1回の短い逆順`ReadRows`で終わります。過去の保持失敗によるバックログを回収するときだけページサイズを上限1024行まで倍増して継続します（Cloud Bigtable公式の約50行推奨を超えるのはバックログ回収時に限ります）。`h`がsnapshotを伴い、まだ行がない場合は、`h`も一覧に加えます。`retired`の行を`active`に戻すことはありません。新しい`n`件を残し、それより古い各行は、古い順（`seq_nr`の昇順）に、`history:state`がまだ`active`のときだけ成功する1回の条件付きの書き込みで退役させます。`history:envelope`を削除し、`history:state`を`retired`にします。古い順に退役させることで、途中失敗や複数書き手競合のもとでも`retired`接頭辞の単調性（`retired`より古い`active`を残さない）を保ちます。`event`のセルは残します。読むのは状態の列だけなので、履歴のpayloadは転送しません。
 
-退役させた行を、もう一度埋めることはありません。遅れた書き手が同じ履歴をコピーしようとしても、`event:envelope`が既にあるので何も書かず、削除した履歴は戻りません。保持が失敗しても、aid・seq_nr・phase・errorを含む`tracing`警告を出すだけで、確定済みの追記は成功し、次のsnapshotを伴う追記でやり直します。保持の費用は、集約のjournalの長さに応じて増えます。TTL方式（`RetentionMode::Ttl`）は提供しません。`retention_mode`は常に`delete`です。
+退役させた行を、もう一度埋めることはありません。遅れた書き手が同じ履歴をコピーしようとしても、`event:envelope`が既にあるので何も書かず、削除した履歴は戻りません。保持が失敗しても、aid・seq_nr・phase・errorを含む`tracing`警告を出すだけで、確定済みの追記は成功し、次のsnapshotを伴う追記でやり直します。ローリングアップグレード等で旧実装（降順退役）の二重障害由来のギャップ（`retired`より古い`active`）が残っていた場合も、最新`n`件の保護は保たれ、残存する古い`active`行は明示的な全範囲保守で回収できます。TTL方式（`RetentionMode::Ttl`）は提供しません。`retention_mode`は常に`delete`です。
 
 ### 履歴件数を変更する
 
