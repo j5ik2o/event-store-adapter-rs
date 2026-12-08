@@ -1,5 +1,5 @@
 [workspace]
-members = ["lib", "test-utils", "examples/*", "conformance-runner", "migration-cli", "api-surface/check", "api-surface/fixtures"]
+members = ["lib", "test-utils", "examples/*", "conformance-runner", "migration-cli", "api-surface/check", "api-surface/fixtures", "quint-mbt"]
 
 resolver = "2"
 

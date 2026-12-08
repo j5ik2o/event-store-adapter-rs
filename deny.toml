@@ -31,6 +31,12 @@ allow = [
   # jsonschema 0.60 (conformance-runner only) brings foldhash (Zlib).
   "Zlib",
 ]
+# quint-connect 0.1.2 (private test-only workspace crate quint-mbt) depends on
+# colored (MPL-2.0). Scope the allowance strictly to colored so MPL-2.0 is not
+# globally enabled for published library dependencies.
+[[licenses.exceptions]]
+allow = ["MPL-2.0"]
+crate = "colored"
 # Workspace-internal crates that are not published by lib-release.yml
 # (only event-store-adapter-rs is) and carry no `license` field of their
 # own; they are covered by the repository's MIT OR Apache-2.0 dual

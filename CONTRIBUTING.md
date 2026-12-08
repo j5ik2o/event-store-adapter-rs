@@ -17,6 +17,7 @@ The repository is a Cargo workspace. The release workflow publishes only `event-
 | `migration-cli` | `event-store-adapter-migration-rs` | The command line tool that migrates v3 data |
 | `api-surface/check` | `event-store-adapter-api-surface-rs` | Checks that the public API has the shape the common contract requires |
 | `api-surface/fixtures` | `event-store-adapter-api-surface-fixtures-rs` | Deliberately shifted definitions for the negative tests of the check |
+| `quint-mbt` | `event-store-adapter-quint-mbt-rs` | Replays `.github/quint/dynamodb_occ_mbt.qnt` traces against `EventStore` implementations via `quint-connect` |
 
 ## Shared contract and decisions
 
@@ -62,7 +63,8 @@ CI (`.github/workflows/ci.yml`) runs on pushes to `main`, on a daily schedule, a
 |:--|:--|:--|
 | `lint` | The conformance data, the SHA-256 values of the pinned files, `tools/user-docs/check.py`, and nightly rustfmt | No |
 | `release-control` | The tests of the release scripts and workflows in `.github/tests/` (unit tests, Hypothesis properties, and local runs of the two release workflows) and actionlint | No |
-| `release-model` | The Quint model of the release path (`.github/quint/run-quint.sh ci`) | No |
+| `release-model` | The Quint models (`.github/quint/run-quint.sh ci`) | No |
+| `quint-mbt` | Model-based testing of `EventStoreForMemory` and `EventStoreForSqlite` via `quint-connect` | No |
 | `test-lib` | All tests of the library with all features | Yes |
 | `test-conformance-migration` | The tests of the conformance runner and the migration CLI with all features | Yes |
 | `api-surface` | The shape of the public API, with the pinned nightly | No |
@@ -70,7 +72,7 @@ CI (`.github/workflows/ci.yml`) runs on pushes to `main`, on a daily schedule, a
 | `clippy` | Clippy with warnings denied for the same eight feature sets | No |
 | `conformance` | The conformance test data for each storage: `memory`, `dynamodb`, `sqlite`, `spanner`, and `bigtable` | `dynamodb`, `spanner`, and `bigtable` only |
 | `audit` | `cargo deny check advisories licenses` | No |
-| `CI Success` | Collects `lint`, `test-lib`, `test-conformance-migration`, `api-surface`, `feature-matrix`, `clippy`, `release-control`, `release-model`, `conformance`, and `aislop`. It does not include `audit` | No |
+| `CI Success` | Collects `lint`, `test-lib`, `test-conformance-migration`, `api-surface`, `feature-matrix`, `clippy`, `release-control`, `release-model`, `quint-mbt`, `conformance`, and `aislop`. It does not include `audit` | No |
 
 Representative local commands based on CI are listed below. The complete commands and all feature combinations are in [the CI workflow](.github/workflows/ci.yml); the feature-matrix and clippy configurations are also described below. `cargo +nightly fmt --all -- --check` is the form that `AGENTS.md` gives for the `cargo fmt -- --check` that the `lint` job runs with the nightly toolchain. The `audit` job runs `cargo deny check advisories licenses` through the cargo-deny action.
 
@@ -88,6 +90,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo run -p event-store-adapter-conformance-rs --release -- --backend memory --data conformance --report conformance-report-memory.json --require-all
 python3 -m unittest discover -s .github/tests -p 'test_*.py' -v
 bash .github/quint/run-quint.sh ci
+cargo test -p event-store-adapter-quint-mbt-rs --all-features -- --ignored --nocapture
 actionlint -shellcheck=''
 cargo deny check advisories licenses
 ```

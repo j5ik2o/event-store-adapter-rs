@@ -1,0 +1,20 @@
+[package]
+name = "event-store-adapter-quint-mbt-rs"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[features]
+default = []
+sqlite = ["event-store-adapter-rs/sqlite", "dep:tempfile"]
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+chrono = { workspace = true }
+event-store-adapter-rs = { path = "../lib" }
+quint-connect = "0.1.2"
+serde = { workspace = true, features = ["derive"] }
+tempfile = { version = "3", optional = true }
+tokio = { workspace = true, features = ["rt", "macros"] }
