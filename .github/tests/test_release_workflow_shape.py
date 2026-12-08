@@ -68,13 +68,14 @@ class ReleaseWorkflowShapeTest(unittest.TestCase):
     def test_the_publish_job_uses_only_the_standard_library(self):
         """再レビュー N3：publish ジョブは pip install をせず、スクリプトは標準ライブラリだけを import する。"""
         self.assertNotRegex(PUBLISH, r'\bpip3?\b|requirements')
-        for script in ('crates-io.py', 'release-gate.py'):
+        allowed_local = {'crates-io.py': {'crates_io_decide'}}
+        for script in ('crates-io.py', 'crates_io_decide.py', 'release-gate.py'):
             tree = ast.parse((GITHUB / script).read_text())
             modules = {alias.name.split('.')[0] for node in ast.walk(tree) if isinstance(node, ast.Import)
                        for alias in node.names}
             modules |= {node.module.split('.')[0] for node in ast.walk(tree)
                         if isinstance(node, ast.ImportFrom) and node.module}
-            self.assertLessEqual(modules, set(sys.stdlib_module_names), script)
+            self.assertLessEqual(modules, set(sys.stdlib_module_names) | allowed_local.get(script, set()), script)
         self.assertNotRegex((GITHUB / 'release-gate-inputs.sh').read_text(), r'\bpip3?\b')
 
     def test_the_steps_before_the_authentication(self):

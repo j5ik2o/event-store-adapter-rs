@@ -43,6 +43,8 @@ FAKE_CRATES_TOKEN = 'fake-crates-token-Zq24Zq'
 
 
 def load_script(filename, name):
+    if str(GITHUB) not in sys.path:
+        sys.path.insert(0, str(GITHUB))
     spec = importlib.util.spec_from_file_location(name, GITHUB / filename)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
