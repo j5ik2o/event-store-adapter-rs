@@ -6,9 +6,6 @@
     "ai-slop",
     "security"
   ],
-  "missingToolsAllowed": {
-    "ruff": "このリポジトリは Rust のプロジェクトで Python のツールを導入していない。format と lint は ruff が無くても Rust 以外の対象を検査でき、実際に指摘を出しているため、ruff の欠落を許可する。"
-  },
   "accepted": [
     {
       "reason": "既存の .claude 配下のツールにある `as unknown as X` の型検査回避。導入前からあるコードで、修正は範囲外。",
